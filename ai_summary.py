@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import os
+import re
+import time
 
 import discord
 from discord.ext import commands
@@ -88,17 +90,84 @@ def _is_monthly_quota_error(exc):
     return "monthly_quota" in text or "monthly quota" in text
 
 
-class _Provider:
-    """One OpenAI-compatible endpoint with its own key list and model."""
+# Plain secrets (API keys, tokens, passwords) redacted before a transcript
+# leaves the server. Internal notes stay excluded by default either way.
+_SECRET_PATTERNS = (
+    re.compile(
+        r"\b(?:sk-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+        r"[A-Za-z0-9_-]{10,})\b"
+    ),
+    re.compile(
+        r"(?i)\b(api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+"
+    ),
+    re.compile(
+        r"mfa\.[A-Za-z0-9_-]{20,}|MT[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}\."
+        r"[A-Za-z0-9_-]{20,}"
+    ),
+)
 
-    __slots__ = ("label", "base_url", "model", "key_count", "client")
+
+def _redact_secrets(text):
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+
+    return text
+
+
+def _monotonic():
+    return time.monotonic()
+
+
+def _now_ts():
+    return time.time()
+
+
+def _key_fp(key):
+    """Short, non-reversible label for a key in logs and status output."""
+    if key:
+        return f"…{key[-4:]}"
+
+    return "none"
+
+
+class _KeyState:
+    """Per-key health: rotation index, cooldown and quota latch."""
+
+    __slots__ = ("key", "client", "cooldown_until", "quota_until", "last_error", "calls")
+
+    def __init__(self, key, base_url):
+        self.key = key
+        self.client = AsyncOpenAI(api_key=key, base_url=base_url) if key else None
+        self.cooldown_until = 0.0
+        self.quota_until = 0.0
+        self.last_error = ""
+        self.calls = 0
+
+
+class _Provider:
+    """One OpenAI-compatible endpoint with its own rotated key list."""
+
+    __slots__ = (
+        "label",
+        "base_url",
+        "model",
+        "key_count",
+        "client",
+        "keys",
+        "states",
+        "cursor",
+    )
 
     def __init__(self, label, keys, base_url, model):
         self.label = label
         self.base_url = base_url
         self.model = model
         self.key_count = len(keys)
-        self.client = AsyncOpenAI(api_key=keys[0], base_url=base_url) if keys else None
+        self.keys = list(keys)
+        self.states = [_KeyState(key, base_url) for key in self.keys]
+        self.cursor = 0
+        # Legacy single-client view: the first key's client.
+        self.client = self.states[0].client if self.states else None
 
 
 class AISummary(commands.Cog):
@@ -146,6 +215,32 @@ class AISummary(commands.Cog):
         # free key is not retried on every ticket close.
         self._quota_exhausted = set()
 
+        # Per-key cooldown on a per-minute 429, and a persisted monthly
+        # latch so a restart does not waste a call re-proving exhaustion.
+        self.key_cooldown_seconds = _env_int("AI_KEY_COOLDOWN_SECONDS", 60)
+        self.state_path = os.getenv(
+            "AI_STATE_PATH",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"),
+        )
+        self._load_state()
+
+        # Duplicate close guard and manual summary cooldown.
+        self._inflight_threads: set[int] = set()
+        self.manual_cooldown_seconds = _env_int("AI_MANUAL_COOLDOWN_SECONDS", 30)
+        self._manual_last: dict[int, float] = {}
+
+        # Transcript caps sent to the provider (start and end kept).
+        self.max_messages = _env_int("AI_MAX_MESSAGES", 200)
+        self.max_chars = _env_int("AI_MAX_CHARS", 30000)
+        self.redact_secrets = _env_bool("AI_REDACT_SECRETS", True)
+
+        # Brief retries while looking for Modmail's closure log.
+        self.closure_search_attempts = _env_int("AI_CLOSURE_SEARCH_ATTEMPTS", 3)
+        self.closure_search_delay = _env_int("AI_CLOSURE_SEARCH_DELAY_SECONDS", 4)
+
+        # Last successful call details for ?summarystatus (no transcript text).
+        self.last_success: dict = {}
+
         self.summary_channel_id = os.getenv("SUMMARY_CHANNEL_ID")
         # Internal staff notes stay out of external summaries unless the
         # server owner explicitly opts in.
@@ -174,10 +269,69 @@ class AISummary(commands.Cog):
 
         self.transcript_cache: dict[int, list[str]] = {}
 
+    # Instance access to the module clocks, for tests and status output.
+    def _monotonic(self):
+        return _monotonic()
+
+    def _now_ts(self):
+        return _now_ts()
+
     def cog_unload(self):
+        self._save_state()
+
         for provider in self.providers:
-            if provider.client:
-                self.bot.loop.create_task(provider.client.close())
+            for state in provider.states:
+                if state.client:
+                    self.bot.loop.create_task(state.client.close())
+
+    # -- persisted quota latch ------------------------------------------
+
+    def _load_state(self):
+        try:
+            import json
+
+            with open(self.state_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+
+            exhausted = data.get("quota_exhausted", {})
+
+            for provider in self.providers:
+                for state in provider.states:
+                    until = exhausted.get(_key_fp(state.key))
+
+                    if until and until > _now_ts():
+                        state.quota_until = float(until)
+
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+    def _save_state(self):
+        try:
+            import json
+
+            exhausted = {}
+
+            for provider in self.providers:
+                if provider.label in self._quota_exhausted:
+                    exhausted[f"provider:{provider.label}"] = _now_ts() + 30 * 86400
+
+                for state in provider.states:
+                    if state.quota_until > _now_ts():
+                        exhausted[_key_fp(state.key)] = state.quota_until
+
+            directory = os.path.dirname(self.state_path)
+
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+
+            with open(self.state_path, "w", encoding="utf-8") as fh:
+                json.dump({"quota_exhausted": exhausted}, fh)
+
+        except OSError:
+            logger.debug("Could not persist AI summary state", exc_info=True)
+
+    def _persist_quota_latch(self, provider, state=None):
+        self._save_state()
 
     def _format_embed_message(self, msg: discord.Message) -> str | None:
         if not msg.embeds:
@@ -320,13 +474,62 @@ class AISummary(commands.Cog):
 
         return names
 
+    def _prepare_transcript(self, entries: list[str]) -> str:
+        """Cap message count and length (keeping start and end), redact secrets."""
+        capped = list(entries)
+
+        if self.max_messages and len(capped) > self.max_messages:
+            keep_head = self.max_messages // 2
+            keep_tail = self.max_messages - keep_head
+            capped = (
+                capped[:keep_head]
+                + [f"…[{len(entries) - self.max_messages} messages omitted]…"]
+                + capped[-keep_tail:]
+            )
+
+        text = "\n".join(capped)
+
+        if self.max_chars and len(text) > self.max_chars:
+            head = self.max_chars // 2
+            tail = self.max_chars - head
+            text = text[:head] + "\n…[omitted]…\n" + text[-tail:]
+
+        if self.redact_secrets:
+            text = _redact_secrets(text)
+
+        return text
+
+    def _ordered_key_states(self, provider, now=None):
+        """Rotate keys; return usable states first, cooled ones last."""
+        if not provider.states:
+            return []
+
+        now = _monotonic() if now is None else now
+        count = len(provider.states)
+        ordered = [
+            provider.states[(provider.cursor + i) % count] for i in range(count)
+        ]
+        provider.cursor = (provider.cursor + 1) % count
+
+        usable = [
+            s
+            for s in ordered
+            if s.cooldown_until <= now and s.quota_until <= _now_ts()
+        ]
+
+        if usable:
+            return usable
+
+        # Every key is resting or quota-latched: nothing to try.
+        return []
+
     async def _generate_summary(
         self,
         entries: list[str],
         focus: str = None,
         thread=None,
     ) -> str:
-        transcript = "\n".join(entries)[-30000:]
+        transcript = self._prepare_transcript(entries)
         prompt = f"Thread transcript:\n\n{transcript}"
 
         opener = getattr(thread, "recipient", None)
@@ -353,53 +556,99 @@ class AISummary(commands.Cog):
         max_tokens = 300 if paragraph else 800
 
         last_error = None
+        started_all = _monotonic()
 
         for provider in self.providers:
-            if provider.label in self._quota_exhausted:
-                continue
+            for state in self._ordered_key_states(provider):
+                started = _monotonic()
 
-            try:
-                response = await provider.client.chat.completions.create(
-                    model=provider.model,
-                    messages=[
-                        {"role": "system", "content": system_content},
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.3,
-                    max_tokens=max_tokens,
+                try:
+                    response = await state.client.chat.completions.create(
+                        model=provider.model,
+                        messages=[
+                            {"role": "system", "content": system_content},
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.3,
+                        max_tokens=max_tokens,
+                    )
+                except RateLimitError as exc:
+                    last_error = exc
+                    state.last_error = _error_text(exc)[:300]
+                    logger.warning(
+                        "AI provider %s rate limited (model=%s key=%s): %s",
+                        provider.label,
+                        provider.model,
+                        _key_fp(state.key),
+                        _error_text(exc),
+                    )
+
+                    if _is_monthly_quota_error(exc):
+                        state.quota_until = _now_ts() + 30 * 86400
+                        self._quota_exhausted.add(provider.label)
+                        logger.warning(
+                            "AI provider %s key %s monthly quota exhausted; "
+                            "skipping that key until it resets",
+                            provider.label,
+                            _key_fp(state.key),
+                        )
+                        self._persist_quota_latch(provider, state)
+                    else:
+                        state.cooldown_until = (
+                            _monotonic() + self.key_cooldown_seconds
+                        )
+                    continue
+                except APIStatusError as exc:
+                    last_error = exc
+                    state.last_error = _error_text(exc)[:300]
+
+                    if exc.status_code >= 500:
+                        logger.warning(
+                            "AI provider %s failed with status %s; "
+                            "trying the next key",
+                            provider.label,
+                            exc.status_code,
+                        )
+                        state.cooldown_until = (
+                            _monotonic() + self.key_cooldown_seconds
+                        )
+                        continue
+
+                    raise
+
+                elapsed = _monotonic() - started
+                state.calls += 1
+                state.last_error = ""
+                usage = getattr(response, "usage", None)
+                tokens = (
+                    f"{getattr(usage, 'prompt_tokens', 0) or 0}+"
+                    f"{getattr(usage, 'completion_tokens', 0) or 0}"
+                    if usage is not None
+                    else "?"
                 )
-            except RateLimitError as exc:
-                last_error = exc
-                logger.warning(
-                    "AI provider %s rate limited (model=%s): %s",
+                self.last_success = {
+                    "provider": provider.label,
+                    "model": provider.model,
+                    "key": _key_fp(state.key),
+                    "messages": len(entries),
+                    "chars": len(transcript),
+                    "tokens": tokens,
+                    "seconds": round(elapsed, 2),
+                    "at": int(_now_ts()),
+                }
+                logger.info(
+                    "AI summary ok provider=%s model=%s key=%s messages=%s "
+                    "chars=%s tokens=%s latency=%.2fs total=%.2fs",
                     provider.label,
                     provider.model,
-                    _error_text(exc),
+                    _key_fp(state.key),
+                    len(entries),
+                    len(transcript),
+                    tokens,
+                    elapsed,
+                    _monotonic() - started_all,
                 )
-
-                if _is_monthly_quota_error(exc):
-                    self._quota_exhausted.add(provider.label)
-                    logger.warning(
-                        "AI provider %s monthly quota exhausted; "
-                        "skipping it until the bot restarts",
-                        provider.label,
-                    )
-                continue
-            except APIStatusError as exc:
-                last_error = exc
-
-                if exc.status_code >= 500:
-                    logger.warning(
-                        "AI provider %s failed with status %s; "
-                        "trying the next provider",
-                        provider.label,
-                        exc.status_code,
-                    )
-                    continue
-
-                raise
-
-            return (response.choices[0].message.content or "").strip()
+                return (response.choices[0].message.content or "").strip()
 
         if last_error is not None:
             raise last_error
@@ -409,6 +658,28 @@ class AISummary(commands.Cog):
             response=None,
             body=None,
         )
+
+    async def _find_closure_log_message_with_retry(
+        self, channel, thread
+    ) -> discord.Message | None:
+        attempts = max(1, self.closure_search_attempts)
+        delay = max(0, self.closure_search_delay)
+
+        for attempt in range(attempts):
+            found = await self._find_closure_log_message(channel, thread)
+
+            if found is not None:
+                return found
+
+            if attempt + 1 < attempts and delay:
+                logger.info(
+                    "Closure log not found yet for thread %s; retrying in %ss",
+                    thread.id,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+        return None
 
     async def _find_closure_log_message(
         self,
@@ -520,7 +791,9 @@ class AISummary(commands.Cog):
         )
 
         try:
-            await target_channel.send(embed=embed)
+            await target_channel.send(
+                embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            )
         except Exception:
             logger.exception(
                 "Failed to post standalone AI summary for thread %s",
@@ -565,6 +838,39 @@ class AISummary(commands.Cog):
     ):
         """Generate an AI summary and append it to the existing closure log."""
 
+        channel_id_guard = None
+
+        try:
+            channel_id_guard = thread.channel.id
+        except Exception:
+            channel_id_guard = None
+
+        if channel_id_guard is not None and channel_id_guard in self._inflight_threads:
+            logger.info(
+                "Ignoring duplicate close for thread %s", channel_id_guard
+            )
+            return
+
+        if channel_id_guard is not None:
+            self._inflight_threads.add(channel_id_guard)
+
+        try:
+            await self._on_thread_close_impl(
+                thread, closer, silent, delete_channel, message, scheduled
+            )
+        finally:
+            if channel_id_guard is not None:
+                self._inflight_threads.discard(channel_id_guard)
+
+    async def _on_thread_close_impl(
+        self,
+        thread,
+        closer,
+        silent,
+        delete_channel,
+        message,
+        scheduled=None,
+    ):
         if not self.client:
             logger.warning(
                 "AI summary skipped: API client is not configured."
@@ -694,7 +1000,7 @@ class AISummary(commands.Cog):
 
         # Find the closure log already sent by Modmail.
         try:
-            log_message = await self._find_closure_log_message(
+            log_message = await self._find_closure_log_message_with_retry(
                 target_channel,
                 thread,
             )
@@ -873,6 +1179,17 @@ class AISummary(commands.Cog):
                 "This command can only be used inside an active Modmail thread."
             )
 
+        now = _monotonic()
+        last = self._manual_last.get(ctx.channel.id, 0.0)
+
+        if self.manual_cooldown_seconds and now - last < self.manual_cooldown_seconds:
+            wait = int(self.manual_cooldown_seconds - (now - last)) + 1
+            return await ctx.send(
+                f"Please wait {wait}s before running `?summary` again in this thread."
+            )
+
+        self._manual_last[ctx.channel.id] = now
+
         async with ctx.typing():
             entries = (
                 await self._collect_from_db(ctx.channel.id)
@@ -924,7 +1241,9 @@ class AISummary(commands.Cog):
                 text=f"{len(entries)} messages analyzed"
             )
 
-            await ctx.send(embed=embed)
+            await ctx.send(
+                embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            )
 
     @commands.command()
     @checks.has_permissions(PermissionLevel.ADMINISTRATOR)
@@ -953,6 +1272,62 @@ class AISummary(commands.Cog):
         await ctx.send(
             f"Summary model set to `{self.model}` for this session. "
             f"Update `AI_MODEL={self.model}` in `.env` to keep it across restarts."
+        )
+
+    @commands.command()
+    @checks.has_permissions(PermissionLevel.SUPPORTER)
+    async def summarystatus(self, ctx):
+        """Show provider health without revealing any key."""
+        lines = []
+
+        for provider in self.providers:
+            parts = [
+                f"{provider.label}: `{provider.model}` "
+                f"(`{provider.base_url}`), {provider.key_count} key(s)"
+            ]
+
+            for state in provider.states:
+                tags = []
+
+                if state.quota_until > _now_ts():
+                    tags.append("monthly-quota")
+
+                if state.cooldown_until > _monotonic():
+                    tags.append(f"cooldown {int(state.cooldown_until - _monotonic())}s")
+
+                if state.last_error:
+                    tags.append("last-error")
+
+                suffix = f" [{', '.join(tags)}]" if tags else ""
+
+                parts.append(f"  - key {_key_fp(state.key)}: {state.calls} call(s){suffix}")
+
+            lines.append("\n".join(parts))
+
+        if not self.providers:
+            lines.append("No AI provider is configured.")
+
+        if self.last_success:
+            ls = self.last_success
+            lines.append(
+                f"Last success: {ls['provider']} `{ls['model']}` key {ls['key']}, "
+                f"{ls['messages']} messages, {ls['chars']} chars, "
+                f"{ls['tokens']} tokens, {ls['seconds']}s"
+            )
+
+        lines.append(
+            f"Style: {self.style}; merge into closure: {self.merge_into_closure}; "
+            f"manual cooldown: {self.manual_cooldown_seconds}s"
+        )
+
+        embed = discord.Embed(
+            title="AI Summary Status",
+            description="\n".join(lines)[:4000],
+            color=self.bot.main_color,
+        )
+
+        await ctx.send(
+            embed=embed, allowed_mentions=discord.AllowedMentions.none()
         )
 
 
