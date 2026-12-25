@@ -12,7 +12,7 @@ When a ticket closes, the plugin adds a short AI summary to Modmail's normal clo
 - Uses the full saved ticket log, so long tickets keep their beginning
 - Includes user messages and every staff reply type (plain, `?reply`, `?preply`, anonymous, snippets)
 - Internal notes, staff-side internal records and `?` commands are excluded
-- Multiple API keys rotate automatically, with a backup provider if the first one runs out
+- Multiple API keys rotate automatically, with a backup provider if the first one is limited or fails (you can configure either or both providers)
 - Secrets in tickets are hidden before anything is sent to the AI
 - Long tickets are shortened safely, keeping the start and the end
 - `?summarystatus` shows provider health (Supporter and above, no keys shown)
@@ -53,11 +53,19 @@ All settings live in the server-root `.env`. Keys are optional unless marked req
 | `AI_MANUAL_COOLDOWN_SECONDS` | No | `30` | Wait between manual `?summary` calls in one thread |
 | `AI_CLOSURE_SEARCH_ATTEMPTS` | No | `3` | Tries to find the closure message before posting separately |
 | `AI_CLOSURE_SEARCH_DELAY_SECONDS` | No | `4` | Wait between closure-message searches |
-| `AI_STATE_PATH` | No | `state.json` beside the plugin | Remembers exhausted monthly quotas across restarts |
+| `AI_STATE_PATH` | No | `state.json` beside the plugin | Remembers exhausted monthly quotas across restarts; a relative value is taken from the bot's working directory, so use an absolute path if that matters |
 
 ## Privacy
 
 Ticket transcripts (user DMs and staff replies) are sent to the configured AI provider. Internal staff notes are excluded unless you opt in. Obvious secrets are hidden before sending. Consider mentioning AI summaries in your server's privacy information.
+
+## Tests
+
+Stubbed-provider regression tests live in `tests/test_ai_summary.py`. They need no API keys, Discord, or network access:
+
+```
+python tests/test_ai_summary.py
+```
 
 ## Licence
 

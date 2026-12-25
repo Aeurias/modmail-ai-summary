@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Nadeshiko
+# Licensed under the EUPL.
+# SPDX-License-Identifier: EUPL-1.2
+#
 # File map, top to bottom:
 #   1. Settings helpers and key fingerprinting
 #   2. Provider and per-key state (_Provider, _KeyState)
@@ -133,9 +137,13 @@ def _now_ts():
 
 
 def _key_fp(key):
-    """Short, non-reversible label for a key in logs and status output."""
+    """Short, non-reversible label for a key in logs and status output.
+
+    Uses the first 8 and last 4 characters so two keys that merely share
+    a suffix do not collide in logs or in the saved quota state.
+    """
     if key:
-        return f"…{key[-4:]}"
+        return f"{key[:8]}…{key[-4:]}"
 
     return "none"
 
@@ -225,21 +233,24 @@ class AISummary(commands.Cog):
             self.fallback_provider = None
 
         # True in the old single-client sense: the primary provider has
-        # at least one usable key. `configured` says the same on the cog.
+        # at least one usable key. Availability checks use `configured`,
+        # which is true when any provider (primary or fallback) is set up,
+        # so a fallback-only configuration still works.
         self._primary_client = primary.first_client
-
-        # Provider labels that last hit a monthly-quota 429 in this process.
-        # They stay out of rotation until the bot restarts, so an exhausted
-        # free key is not retried on every ticket close.
-        self._quota_exhausted = set()
 
         # Per-key cooldown on a per-minute 429, and a persisted monthly
         # latch so a restart does not waste a call re-proving exhaustion.
         self.key_cooldown_seconds = _env_int("AI_KEY_COOLDOWN_SECONDS", 60)
-        self.state_path = os.getenv(
-            "AI_STATE_PATH",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"),
-        )
+        # A relative AI_STATE_PATH is taken from the bot's working
+        # directory; the default sits beside this plugin file.
+        configured_path = os.getenv("AI_STATE_PATH")
+
+        if configured_path:
+            self.state_path = configured_path
+        else:
+            self.state_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "state.json"
+            )
         self._load_state()
 
         # Duplicate close guard and manual summary cooldown.
@@ -289,20 +300,13 @@ class AISummary(commands.Cog):
 
     @property
     def configured(self):
+        """True when at least one usable provider is configured."""
         return bool(self.providers)
 
     @property
     def client(self):
         """Legacy name for the primary provider's first client."""
         return self._primary_client
-
-    # Instance wrappers let tests patch the clock without touching the
-    # module-level helpers used elsewhere in this file.
-    def _monotonic(self):
-        return _monotonic()
-
-    def _now_ts(self):
-        return _now_ts()
 
     def cog_unload(self):
         self._save_state()
@@ -331,6 +335,7 @@ class AISummary(commands.Cog):
                         state.quota_until = float(until)
 
         except (OSError, ValueError, TypeError, AttributeError):
+            # A missing or unreadable state file just means no latch yet.
             pass
 
     def _save_state(self):
@@ -340,9 +345,6 @@ class AISummary(commands.Cog):
             exhausted = {}
 
             for provider in self.providers:
-                if provider.label in self._quota_exhausted:
-                    exhausted[f"provider:{provider.label}"] = _now_ts() + 30 * 86400
-
                 for state in provider.states:
                     if state.quota_until > _now_ts():
                         exhausted[_key_fp(state.key)] = state.quota_until
@@ -358,10 +360,11 @@ class AISummary(commands.Cog):
         except OSError:
             logger.debug("Could not persist AI summary state", exc_info=True)
 
-    def _persist_quota_latch(self, provider, state=None):
+    def _persist_quota_latch(self):
+        """Save the quota latch now, so a restart keeps it."""
         self._save_state()
 
-    def _format_embed_message(self, msg: discord.Message) -> str | None:
+    def _format_embed_message(self, msg) -> str | None:
         if not msg.embeds:
             return None
 
@@ -407,7 +410,7 @@ class AISummary(commands.Cog):
         return f"[{role}] {sender}: {content}"
 
     def _format_plain_message(
-        self, msg: discord.Message, thread=None
+        self, msg, thread=None
     ) -> str | None:
         if msg.author == self.bot.user:
             return None
@@ -429,14 +432,14 @@ class AISummary(commands.Cog):
 
         return f"[{role}] {msg.author.display_name}: {content}"
 
-    def _format_message(self, msg: discord.Message, thread=None) -> str | None:
+    def _format_message(self, msg, thread=None) -> str | None:
         return self._format_embed_message(msg) or self._format_plain_message(
             msg, thread
         )
 
     async def _collect_from_history(
         self,
-        channel: discord.TextChannel,
+        channel,
         thread=None,
         limit: int = 150,
     ) -> list[str]:
@@ -451,7 +454,7 @@ class AISummary(commands.Cog):
         return entries
 
     async def _collect_from_db(self, channel_id: int) -> list[str]:
-        """Fallback to Modmail's MongoDB log."""
+        """Primary source: Modmail's saved MongoDB log for this channel."""
         try:
             log_data = await self.bot.api.get_log(channel_id)
 
@@ -540,7 +543,12 @@ class AISummary(commands.Cog):
         return text
 
     def _ordered_key_states(self, provider, now=None):
-        """Rotate keys; return usable states first, cooled ones last."""
+        """Rotate keys and return only the usable ones.
+
+        Cooled-down or quota-latched keys are left out entirely, so an
+        empty list means every key is resting and the caller should move
+        on to the next provider (or give up) without making a call.
+        """
         if not provider.states:
             return []
 
@@ -660,14 +668,13 @@ class AISummary(commands.Cog):
 
             if _is_monthly_quota_error(exc):
                 state.quota_until = _now_ts() + 30 * 86400
-                self._quota_exhausted.add(provider.label)
                 logger.warning(
                     "AI provider %s key %s monthly quota exhausted; "
                     "skipping that key until it resets",
                     provider.label,
                     _key_fp(state.key),
                 )
-                self._persist_quota_latch(provider, state)
+                self._persist_quota_latch()
             else:
                 state.cooldown_until = _monotonic() + self.key_cooldown_seconds
 
@@ -685,7 +692,17 @@ class AISummary(commands.Cog):
                 state.cooldown_until = _monotonic() + self.key_cooldown_seconds
                 return None, exc
 
-            raise
+            # Any other client error (bad model name, bad key, request
+            # rejected) still falls over to the next key and provider.
+            # The last error is re-raised at the end if nothing works,
+            # so misconfiguration is never silently swallowed.
+            logger.warning(
+                "AI provider %s failed with status %s; trying the next key",
+                provider.label,
+                exc.status_code,
+            )
+            state.cooldown_until = _monotonic() + self.key_cooldown_seconds
+            return None, exc
 
         elapsed = _monotonic() - started
         text = (response.choices[0].message.content or "").strip()
@@ -697,6 +714,23 @@ class AISummary(commands.Cog):
         focus: str = None,
         thread=None,
     ) -> str:
+        text, _model = await self._generate_summary_with_model(
+            entries, focus=focus, thread=thread
+        )
+        return text
+
+    async def _generate_summary_with_model(
+        self,
+        entries,
+        focus=None,
+        thread=None,
+    ):
+        """Return (summary_text, model_that_made_it).
+
+        Walks every provider and key before giving up, so a 4xx on the
+        primary still falls over to the backup provider. The last error
+        is re-raised only when nothing worked.
+        """
         prompt, transcript = self._build_prompt(entries, focus, thread)
         system_content, max_tokens = self._system_prompt_and_budget()
 
@@ -723,7 +757,7 @@ class AISummary(commands.Cog):
                     elapsed,
                     _monotonic() - started_all,
                 )
-                return text
+                return text, provider.model
 
         if last_error is not None:
             raise last_error
@@ -736,7 +770,7 @@ class AISummary(commands.Cog):
 
     async def _find_closure_log_message_with_retry(
         self, channel, thread
-    ) -> discord.Message | None:
+    ) -> object | None:
         attempts = max(1, self.closure_search_attempts)
         delay = max(0, self.closure_search_delay)
 
@@ -760,8 +794,11 @@ class AISummary(commands.Cog):
         self,
         channel: discord.TextChannel,
         thread,
-    ) -> discord.Message | None:
-        """Find the existing Modmail closure log."""
+    ) -> object | None:
+        """Find the existing Modmail closure log.
+
+        Returns the message, or None when it has not appeared yet.
+        """
 
         recipient = getattr(thread, "recipient", None)
 
@@ -825,7 +862,7 @@ class AISummary(commands.Cog):
 
         return None
 
-    def _get_summary_channel(self) -> discord.TextChannel | None:
+    def _get_summary_channel(self):
         if self.summary_channel_id and self.summary_channel_id.isdigit():
             ch = self.bot.get_channel(int(self.summary_channel_id))
 
@@ -834,14 +871,6 @@ class AISummary(commands.Cog):
 
         return None
 
-    def _get_target_log_channel(self) -> discord.TextChannel | None:
-        dedicated = self._get_summary_channel()
-
-        if dedicated is not None:
-            return dedicated
-
-        return self.bot.log_channel
-
     async def _post_standalone_summary(
         self,
         target_channel,
@@ -849,6 +878,7 @@ class AISummary(commands.Cog):
         closer,
         summary_text,
         entries,
+        model_label=None,
     ):
         recipient_label = (
             str(thread.recipient)
@@ -860,9 +890,14 @@ class AISummary(commands.Cog):
             description=summary_text[:4000],
             color=self.bot.main_color,
         )
+        # Name the model that actually produced this summary; the
+        # primary model is only the fallback when it is unknown.
+        if model_label is None:
+            model_label = self.model
+
         embed.set_footer(
             text=f"User ID: {thread.id} • Closed by {closer} • "
-            f"{len(entries)} messages • {self.model}"
+            f"{len(entries)} messages • {model_label}"
         )
 
         try:
@@ -939,22 +974,22 @@ class AISummary(commands.Cog):
 
     # -- the close path ---------------------------------------------------
 
-    async def _close_target_channel(self):
-        """Where a standalone summary would go, or the log channel."""
-        target_channel = self.bot.log_channel
+    def _close_target_channel(self):
+        """Where a standalone summary would go, or the log channel.
 
-        if not target_channel:
-            return None
-
+        The dedicated channel wins whenever merge mode is off, even
+        when the main log channel is not set — it exists for exactly
+        that setup.
+        """
         # SUMMARY_CHANNEL_ID only has a destination to send to in
         # standalone mode; merge mode always edits the log channel.
         if not self.merge_into_closure:
             dedicated = self._get_summary_channel()
 
             if dedicated is not None:
-                target_channel = dedicated
+                return dedicated
 
-        return target_channel
+        return self.bot.log_channel
 
     async def _collect_close_entries(self, thread, channel_id):
         """Database log first, then the cache, then channel history."""
@@ -982,13 +1017,16 @@ class AISummary(commands.Cog):
     async def _summarise_on_close(self, thread, channel_id, entries):
         """Generate the summary, retrying once from the saved log if asked.
 
-        Returns (summary_text, entries) or (None, entries). The entries
-        may be replaced by the retry's fresh database read.
+        Returns (summary_text, entries, model_label), or
+        (None, entries, None). The entries may be replaced by the
+        retry's fresh database read.
         """
         try:
-            summary_text = await self._generate_summary(
-                entries,
-                thread=thread,
+            summary_text, model_label = (
+                await self._generate_summary_with_model(
+                    entries,
+                    thread=thread,
+                )
             )
         except RateLimitError:
             logger.exception(
@@ -996,7 +1034,7 @@ class AISummary(commands.Cog):
                 "every configured provider is exhausted",
                 channel_id,
             )
-            return None, entries
+            return None, entries, None
 
         except APIStatusError as e:
             logger.exception(
@@ -1005,7 +1043,7 @@ class AISummary(commands.Cog):
                 e.status_code,
                 e.message,
             )
-            return None, entries
+            return None, entries, None
 
         except Exception:
             if not self.db_retry:
@@ -1013,7 +1051,7 @@ class AISummary(commands.Cog):
                     "Auto-summary failed for thread %s",
                     channel_id,
                 )
-                return None, entries
+                return None, entries, None
 
             logger.exception(
                 "Auto-summary failed for thread %s; "
@@ -1023,26 +1061,28 @@ class AISummary(commands.Cog):
             retry_entries = await self._collect_from_db(channel_id)
 
             if not retry_entries or retry_entries == entries:
-                return None, entries
+                return None, entries, None
 
             try:
-                summary_text = await self._generate_summary(
-                    retry_entries,
-                    thread=thread,
+                summary_text, model_label = (
+                    await self._generate_summary_with_model(
+                        retry_entries,
+                        thread=thread,
+                    )
                 )
             except Exception:
                 logger.exception(
                     "Auto-summary retry failed for thread %s; giving up",
                     channel_id,
                 )
-                return None, entries
+                return None, entries, None
 
-            return summary_text, retry_entries
+            return summary_text, retry_entries, model_label
 
-        return summary_text, entries
+        return summary_text, entries, model_label
 
     async def _post_fallback_if_enabled(
-        self, target_channel, thread, closer, summary_text, entries
+        self, target_channel, thread, closer, summary_text, entries, model_label=None
     ):
         """Post the summary on its own when the merge cannot happen."""
         if not self.fallback_to_standalone:
@@ -1054,6 +1094,7 @@ class AISummary(commands.Cog):
             closer,
             summary_text,
             entries,
+            model_label=model_label,
         )
 
     def _merged_embed(self, original_embed, recipient_label, summary_text):
@@ -1069,20 +1110,20 @@ class AISummary(commands.Cog):
 
         # Keep the closure header intact: trim the summary, not the
         # whole description, when Discord's 4096 limit would bite.
-        budget = 4096 - len(original_description) - 6
+        header = f"**AI Ticket Summary • {recipient_label}**"
+        overhead = len(original_description) + len(header) + 4
+        budget = 4096 - overhead
 
-        if budget < 1:
+        if budget < 0:
             budget = 0
 
-        trimmed_summary = summary_text[:budget]
         embed.description = (
-            f"{original_description}\n\n"
-            f"**AI Ticket Summary • {recipient_label}**\n\n{trimmed_summary}"
-        )[:4096]
+            f"{original_description}\n\n{header}\n\n{summary_text[:budget]}"
+        )
         return embed
 
     async def _merge_into_closure(
-        self, target_channel, thread, closer, summary_text, entries
+        self, target_channel, thread, closer, summary_text, entries, model_label=None
     ):
         """Add the summary to Modmail's closure log, or fall back."""
         # Find the closure log already sent by Modmail.
@@ -1097,7 +1138,12 @@ class AISummary(commands.Cog):
                 thread.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
             return
 
@@ -1111,7 +1157,12 @@ class AISummary(commands.Cog):
                 thread.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
             return
 
@@ -1121,7 +1172,12 @@ class AISummary(commands.Cog):
                 log_message.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
             return
 
@@ -1151,7 +1207,12 @@ class AISummary(commands.Cog):
                 thread.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
         except discord.NotFound:
             logger.warning(
@@ -1160,7 +1221,12 @@ class AISummary(commands.Cog):
                 thread.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
         except Exception:
             logger.exception(
@@ -1168,7 +1234,12 @@ class AISummary(commands.Cog):
                 thread.id,
             )
             await self._post_fallback_if_enabled(
-                target_channel, thread, closer, summary_text, entries
+                target_channel,
+                thread,
+                closer,
+                summary_text,
+                entries,
+                model_label=model_label,
             )
 
     async def _on_thread_close_impl(
@@ -1180,11 +1251,11 @@ class AISummary(commands.Cog):
         message,
         scheduled=None,
     ):
-        if not self.client:
-            logger.warning("AI summary skipped: API client is not configured.")
+        if not self.configured:
+            logger.warning("AI summary skipped: no AI provider is configured.")
             return
 
-        target_channel = await self._close_target_channel()
+        target_channel = self._close_target_channel()
 
         if not target_channel:
             logger.warning(
@@ -1208,7 +1279,7 @@ class AISummary(commands.Cog):
             )
             return
 
-        summary_text, entries = await self._summarise_on_close(
+        summary_text, entries, model_label = await self._summarise_on_close(
             thread, channel_id, entries
         )
 
@@ -1229,29 +1300,40 @@ class AISummary(commands.Cog):
                 closer,
                 summary_text,
                 entries,
+                model_label=model_label,
             )
             return
 
         await self._merge_into_closure(
-            target_channel, thread, closer, summary_text, entries
+            target_channel,
+            thread,
+            closer,
+            summary_text,
+            entries,
+            model_label=model_label,
         )
 
     @commands.command(aliases=["sum", "tldr"])
     @checks.has_permissions(PermissionLevel.SUPPORTER)
     async def summary(self, ctx, *, focus: str = None):
         """Manually summarize the current open Modmail thread."""
+        # Every reply here carries allowed_mentions=none; nothing a
+        # transcript contains can ping anyone through this command.
 
-        if not self.client:
+        if not self.configured:
             return await ctx.send(
-                "Missing `AI_API_KEY` or `AI_API_KEYS` in `.env`. "
-                "Add your key(s) and restart the bot."
+                "No AI provider is configured. "
+                "Add `AI_API_KEY` or `AI_API_KEYS` in `.env`, "
+                "restart the bot, and try again.",
+                allowed_mentions=discord.AllowedMentions.none(),
             )
 
         thread = await self.bot.threads.find(channel=ctx.channel)
 
         if not thread:
             return await ctx.send(
-                "This command can only be used inside an active Modmail thread."
+                "This command can only be used inside an active Modmail thread.",
+                allowed_mentions=discord.AllowedMentions.none(),
             )
 
         now = _monotonic()
@@ -1260,7 +1342,8 @@ class AISummary(commands.Cog):
         if self.manual_cooldown_seconds and now - last < self.manual_cooldown_seconds:
             wait = int(self.manual_cooldown_seconds - (now - last)) + 1
             return await ctx.send(
-                f"Please wait {wait}s before running `?summary` again in this thread."
+                f"Please wait {wait}s before running `?summary` again in this thread.",
+                allowed_mentions=discord.AllowedMentions.none(),
             )
 
         self._manual_last[ctx.channel.id] = now
@@ -1274,7 +1357,8 @@ class AISummary(commands.Cog):
 
             if not entries:
                 return await ctx.send(
-                    "No relayed messages found in this thread to summarize."
+                    "No relayed messages found in this thread to summarize.",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
 
             try:
@@ -1287,23 +1371,35 @@ class AISummary(commands.Cog):
             except RateLimitError:
                 return await ctx.send(
                     "API rate limit reached on every configured provider. "
-                    "Wait a few seconds, or check the monthly quota, and try again."
+                    "Wait a few seconds, or check the monthly quota, and try again.",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
 
             except APIStatusError as e:
+                # Status only; the provider's message stays in the log.
+                logger.warning(
+                    "Manual summary API error: status=%s message=%s",
+                    e.status_code,
+                    e.message,
+                )
                 return await ctx.send(
-                    f"API error (`{e.status_code}`): {e.message}"
+                    f"API error (`{e.status_code}`). "
+                    "The details are in the bot log.",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
 
-            except Exception as e:
+            except Exception:
                 logger.exception("Manual summary failed")
                 return await ctx.send(
-                    f"Failed to generate summary: `{e}`"
+                    "Failed to generate summary. "
+                    "The details are in the bot log.",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
 
             if not summary_text:
                 return await ctx.send(
-                    "The model returned an empty response."
+                    "The model returned an empty response.",
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
 
             embed = discord.Embed(
@@ -1326,7 +1422,7 @@ class AISummary(commands.Cog):
         """View or switch the active model ID on the fly."""
 
         if not model_name:
-            fallback = ".."
+            fallback = "not configured"
 
             if self.fallback_provider is not None:
                 fallback = (
@@ -1346,7 +1442,8 @@ class AISummary(commands.Cog):
 
         await ctx.send(
             f"Summary model set to `{self.model}` for this session. "
-            f"Update `AI_MODEL={self.model}` in `.env` to keep it across restarts."
+            f"Update `AI_MODEL={self.model}` in `.env` to keep it across restarts.",
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @commands.command()
