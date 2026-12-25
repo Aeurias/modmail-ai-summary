@@ -762,10 +762,11 @@ class AISummary(commands.Cog):
         if last_error is not None:
             raise last_error
 
-        raise RateLimitError(
-            "All configured AI providers are quota-exhausted",
-            response=None,
-            body=None,
+        # Never construct SDK error objects ourselves: their constructors
+        # differ between openai majors (3.x requires a real httpx2
+        # Response). A plain RuntimeError is caught by both callers.
+        raise RuntimeError(
+            "All configured AI providers are quota-exhausted"
         )
 
     async def _find_closure_log_message_with_retry(
