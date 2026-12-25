@@ -1,3 +1,13 @@
+# File map, top to bottom:
+#   1. Settings helpers and key fingerprinting
+#   2. Provider and per-key state (_Provider, _KeyState)
+#   3. The AISummary cog:
+#      - persisted monthly-quota memory
+#      - transcript building (database log, then cache, then channel history)
+#      - calling a provider, rotating keys and falling over on limits
+#      - finding Modmail's closure log and merging the summary into it
+#      - the ?summary, ?summarymodel and ?summarystatus commands
+
 import asyncio
 import logging
 import os
@@ -131,7 +141,7 @@ def _key_fp(key):
 
 
 class _KeyState:
-    """Per-key health: rotation index, cooldown and quota latch."""
+    """Per-key health: cooldown, monthly-quota latch, errors and call count."""
 
     __slots__ = ("key", "client", "cooldown_until", "quota_until", "last_error", "calls")
 
@@ -152,7 +162,6 @@ class _Provider:
         "base_url",
         "model",
         "key_count",
-        "client",
         "keys",
         "states",
         "cursor",
@@ -166,8 +175,16 @@ class _Provider:
         self.keys = list(keys)
         self.states = [_KeyState(key, base_url) for key in self.keys]
         self.cursor = 0
-        # Legacy single-client view: the first key's client.
-        self.client = self.states[0].client if self.states else None
+
+    @property
+    def configured(self):
+        """True when at least one key produced a usable client."""
+        return any(state.client is not None for state in self.states)
+
+    @property
+    def first_client(self):
+        """The first key's client, kept for simple availability checks."""
+        return self.states[0].client if self.states else None
 
 
 class AISummary(commands.Cog):
@@ -193,7 +210,7 @@ class AISummary(commands.Cog):
         primary = _Provider("primary", primary_keys, self.base_url, self.model)
         self.primary_provider = primary
 
-        if primary.client is not None:
+        if primary.configured:
             self.providers.append(primary)
 
         if fallback_keys:
@@ -202,13 +219,14 @@ class AISummary(commands.Cog):
             )
             self.fallback_provider = fallback
 
-            if fallback.client is not None:
+            if fallback.configured:
                 self.providers.append(fallback)
         else:
             self.fallback_provider = None
 
-        # Legacy single-key attribute: availability checks use `self.client`.
-        self.client = primary.client
+        # True in the old single-client sense: the primary provider has
+        # at least one usable key. `configured` says the same on the cog.
+        self._primary_client = primary.first_client
 
         # Provider labels that last hit a monthly-quota 429 in this process.
         # They stay out of rotation until the bot restarts, so an exhausted
@@ -269,7 +287,17 @@ class AISummary(commands.Cog):
 
         self.transcript_cache: dict[int, list[str]] = {}
 
-    # Instance access to the module clocks, for tests and status output.
+    @property
+    def configured(self):
+        return bool(self.providers)
+
+    @property
+    def client(self):
+        """Legacy name for the primary provider's first client."""
+        return self._primary_client
+
+    # Instance wrappers let tests patch the clock without touching the
+    # module-level helpers used elsewhere in this file.
     def _monotonic(self):
         return _monotonic()
 
@@ -351,18 +379,30 @@ class AISummary(commands.Cog):
         if has_attachment:
             content = f"{content} [Attachment]".strip()
 
-        sender = emb.author.name if emb.author and emb.author.name else "Unknown"
-        footer = emb.footer.text if emb.footer and emb.footer.text else ""
+        # Sender and footer, each with a plain fallback when missing.
+        if emb.author and emb.author.name:
+            sender = emb.author.name
+        else:
+            sender = "Unknown"
+
+        if emb.footer and emb.footer.text:
+            footer = emb.footer.text
+        else:
+            footer = ""
 
         if "internal" in footer.lower() and not self.include_internal_notes:
             return None
 
+        # Role from the footer: ticket opener, anonymous staff reply, a
+        # named staff reply, or a plain relayed message with no footer.
         if footer.startswith("User ID:"):
             role = "User"
         elif "Anonymous Reply" in footer:
             role = "Staff"
+        elif footer:
+            role = f"Staff ({footer})"
         else:
-            role = f"Staff ({footer})" if footer else "Message"
+            role = "Message"
 
         return f"[{role}] {sender}: {content}"
 
@@ -523,132 +563,167 @@ class AISummary(commands.Cog):
         # Every key is resting or quota-latched: nothing to try.
         return []
 
+    # -- calling a provider ----------------------------------------------
+
+    def _build_prompt(self, entries, focus, thread):
+        """Assemble the user prompt: roles header, focus, then transcript."""
+        transcript = self._prepare_transcript(entries)
+        opener = getattr(thread, "recipient", None)
+        staff = self._staff_names(entries)
+
+        header = []
+
+        if opener is not None:
+            header.append(f"Ticket opener ([User]): {opener}")
+
+        if staff:
+            header.append("Staff involved ([Staff]): " + ", ".join(staff))
+
+        parts = header + [f"Thread transcript:\n\n{transcript}"]
+
+        if focus:
+            parts.append(f"Specific question/focus from staff: {focus}")
+
+        return "\n\n".join(parts), transcript
+
+    def _system_prompt_and_budget(self):
+        """Pick the style prompt and its token budget."""
+        if self.style == "paragraph":
+            return SYSTEM_PROMPT_PARAGRAPH, 300
+
+        return SYSTEM_PROMPT_BULLETS, 800
+
+    def _record_success(self, provider, state, response, entry_count, char_count, elapsed, total):
+        """Note a good call for ?summarystatus and the log; no secrets."""
+        state.calls += 1
+        state.last_error = ""
+
+        usage = getattr(response, "usage", None)
+
+        if usage is not None:
+            prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+            completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+            tokens = f"{prompt_tokens}+{completion_tokens}"
+        else:
+            tokens = "?"
+
+        self.last_success = {
+            "provider": provider.label,
+            "model": provider.model,
+            "key": _key_fp(state.key),
+            "messages": entry_count,
+            "chars": char_count,
+            "tokens": tokens,
+            "seconds": round(elapsed, 2),
+            "at": int(_now_ts()),
+        }
+        logger.info(
+            "AI summary ok provider=%s model=%s key=%s messages=%s "
+            "chars=%s tokens=%s latency=%.2fs total=%.2fs",
+            provider.label,
+            provider.model,
+            _key_fp(state.key),
+            entry_count,
+            char_count,
+            tokens,
+            elapsed,
+            total,
+        )
+
+    async def _try_one_key(self, provider, state, prompt, system_content, max_tokens):
+        """Call one key once. Returns the summary text, or None to move on.
+
+        Raises APIStatusError for a non-retryable 4xx, exactly as the old
+        inline loop did, so callers keep the same error handling.
+        """
+        started = _monotonic()
+
+        try:
+            response = await state.client.chat.completions.create(
+                model=provider.model,
+                messages=[
+                    {"role": "system", "content": system_content},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.3,
+                max_tokens=max_tokens,
+            )
+        except RateLimitError as exc:
+            state.last_error = _error_text(exc)[:300]
+            logger.warning(
+                "AI provider %s rate limited (model=%s key=%s): %s",
+                provider.label,
+                provider.model,
+                _key_fp(state.key),
+                _error_text(exc),
+            )
+
+            if _is_monthly_quota_error(exc):
+                state.quota_until = _now_ts() + 30 * 86400
+                self._quota_exhausted.add(provider.label)
+                logger.warning(
+                    "AI provider %s key %s monthly quota exhausted; "
+                    "skipping that key until it resets",
+                    provider.label,
+                    _key_fp(state.key),
+                )
+                self._persist_quota_latch(provider, state)
+            else:
+                state.cooldown_until = _monotonic() + self.key_cooldown_seconds
+
+            return None, exc
+
+        except APIStatusError as exc:
+            state.last_error = _error_text(exc)[:300]
+
+            if exc.status_code >= 500:
+                logger.warning(
+                    "AI provider %s failed with status %s; trying the next key",
+                    provider.label,
+                    exc.status_code,
+                )
+                state.cooldown_until = _monotonic() + self.key_cooldown_seconds
+                return None, exc
+
+            raise
+
+        elapsed = _monotonic() - started
+        text = (response.choices[0].message.content or "").strip()
+        return (text, elapsed, response), None
+
     async def _generate_summary(
         self,
         entries: list[str],
         focus: str = None,
         thread=None,
     ) -> str:
-        transcript = self._prepare_transcript(entries)
-        prompt = f"Thread transcript:\n\n{transcript}"
-
-        opener = getattr(thread, "recipient", None)
-        staff = self._staff_names(entries)
-
-        if opener is not None or staff:
-            header = []
-
-            if opener is not None:
-                header.append(f"Ticket opener ([User]): {opener}")
-
-            if staff:
-                header.append("Staff involved ([Staff]): " + ", ".join(staff))
-
-            prompt = "\n".join(header) + "\n\n" + prompt
-
-        if focus:
-            prompt += f"\n\nSpecific question/focus from staff: {focus}"
-
-        paragraph = self.style == "paragraph"
-        system_content = (
-            SYSTEM_PROMPT_PARAGRAPH if paragraph else SYSTEM_PROMPT_BULLETS
-        )
-        max_tokens = 300 if paragraph else 800
+        prompt, transcript = self._build_prompt(entries, focus, thread)
+        system_content, max_tokens = self._system_prompt_and_budget()
 
         last_error = None
         started_all = _monotonic()
 
         for provider in self.providers:
             for state in self._ordered_key_states(provider):
-                started = _monotonic()
-
-                try:
-                    response = await state.client.chat.completions.create(
-                        model=provider.model,
-                        messages=[
-                            {"role": "system", "content": system_content},
-                            {"role": "user", "content": prompt},
-                        ],
-                        temperature=0.3,
-                        max_tokens=max_tokens,
-                    )
-                except RateLimitError as exc:
-                    last_error = exc
-                    state.last_error = _error_text(exc)[:300]
-                    logger.warning(
-                        "AI provider %s rate limited (model=%s key=%s): %s",
-                        provider.label,
-                        provider.model,
-                        _key_fp(state.key),
-                        _error_text(exc),
-                    )
-
-                    if _is_monthly_quota_error(exc):
-                        state.quota_until = _now_ts() + 30 * 86400
-                        self._quota_exhausted.add(provider.label)
-                        logger.warning(
-                            "AI provider %s key %s monthly quota exhausted; "
-                            "skipping that key until it resets",
-                            provider.label,
-                            _key_fp(state.key),
-                        )
-                        self._persist_quota_latch(provider, state)
-                    else:
-                        state.cooldown_until = (
-                            _monotonic() + self.key_cooldown_seconds
-                        )
-                    continue
-                except APIStatusError as exc:
-                    last_error = exc
-                    state.last_error = _error_text(exc)[:300]
-
-                    if exc.status_code >= 500:
-                        logger.warning(
-                            "AI provider %s failed with status %s; "
-                            "trying the next key",
-                            provider.label,
-                            exc.status_code,
-                        )
-                        state.cooldown_until = (
-                            _monotonic() + self.key_cooldown_seconds
-                        )
-                        continue
-
-                    raise
-
-                elapsed = _monotonic() - started
-                state.calls += 1
-                state.last_error = ""
-                usage = getattr(response, "usage", None)
-                tokens = (
-                    f"{getattr(usage, 'prompt_tokens', 0) or 0}+"
-                    f"{getattr(usage, 'completion_tokens', 0) or 0}"
-                    if usage is not None
-                    else "?"
+                result, error = await self._try_one_key(
+                    provider, state, prompt, system_content, max_tokens
                 )
-                self.last_success = {
-                    "provider": provider.label,
-                    "model": provider.model,
-                    "key": _key_fp(state.key),
-                    "messages": len(entries),
-                    "chars": len(transcript),
-                    "tokens": tokens,
-                    "seconds": round(elapsed, 2),
-                    "at": int(_now_ts()),
-                }
-                logger.info(
-                    "AI summary ok provider=%s model=%s key=%s messages=%s "
-                    "chars=%s tokens=%s latency=%.2fs total=%.2fs",
-                    provider.label,
-                    provider.model,
-                    _key_fp(state.key),
+
+                if error is not None:
+                    last_error = error
+                    continue
+
+                text, elapsed, response = result
+                self._record_success(
+                    provider,
+                    state,
+                    response,
                     len(entries),
                     len(transcript),
-                    tokens,
                     elapsed,
                     _monotonic() - started_all,
                 )
-                return (response.choices[0].message.content or "").strip()
+                return text
 
         if last_error is not None:
             raise last_error
@@ -862,32 +937,15 @@ class AISummary(commands.Cog):
             if channel_id_guard is not None:
                 self._inflight_threads.discard(channel_id_guard)
 
-    async def _on_thread_close_impl(
-        self,
-        thread,
-        closer,
-        silent,
-        delete_channel,
-        message,
-        scheduled=None,
-    ):
-        if not self.client:
-            logger.warning(
-                "AI summary skipped: API client is not configured."
-            )
-            return
+    # -- the close path ---------------------------------------------------
 
+    async def _close_target_channel(self):
+        """Where a standalone summary would go, or the log channel."""
         target_channel = self.bot.log_channel
 
         if not target_channel:
-            logger.warning(
-                "Cannot merge AI summary for thread %s: log channel not found.",
-                thread.id,
-            )
-            return
+            return None
 
-        channel_id = thread.channel.id
-        cached = self.transcript_cache.pop(channel_id, None)
         # SUMMARY_CHANNEL_ID only has a destination to send to in
         # standalone mode; merge mode always edits the log channel.
         if not self.merge_into_closure:
@@ -896,8 +954,12 @@ class AISummary(commands.Cog):
             if dedicated is not None:
                 target_channel = dedicated
 
-        # Prefer the saved database log, then cache, then channel history.
+        return target_channel
+
+    async def _collect_close_entries(self, thread, channel_id):
+        """Database log first, then the cache, then channel history."""
         entries = await self._collect_from_db(channel_id)
+        cached = self.transcript_cache.pop(channel_id, None)
 
         if not entries and cached:
             entries = cached
@@ -908,13 +970,234 @@ class AISummary(commands.Cog):
                     thread.channel,
                     thread,
                 )
-
             except Exception:
                 logger.exception(
                     "Failed to collect channel history for thread %s",
                     thread.id,
                 )
-                return
+                return None
+
+        return entries
+
+    async def _summarise_on_close(self, thread, channel_id, entries):
+        """Generate the summary, retrying once from the saved log if asked.
+
+        Returns (summary_text, entries) or (None, entries). The entries
+        may be replaced by the retry's fresh database read.
+        """
+        try:
+            summary_text = await self._generate_summary(
+                entries,
+                thread=thread,
+            )
+        except RateLimitError:
+            logger.exception(
+                "AI API rate limit reached for thread %s; "
+                "every configured provider is exhausted",
+                channel_id,
+            )
+            return None, entries
+
+        except APIStatusError as e:
+            logger.exception(
+                "AI API error for thread %s: status=%s message=%s",
+                channel_id,
+                e.status_code,
+                e.message,
+            )
+            return None, entries
+
+        except Exception:
+            if not self.db_retry:
+                logger.exception(
+                    "Auto-summary failed for thread %s",
+                    channel_id,
+                )
+                return None, entries
+
+            logger.exception(
+                "Auto-summary failed for thread %s; "
+                "retrying once from the saved log",
+                channel_id,
+            )
+            retry_entries = await self._collect_from_db(channel_id)
+
+            if not retry_entries or retry_entries == entries:
+                return None, entries
+
+            try:
+                summary_text = await self._generate_summary(
+                    retry_entries,
+                    thread=thread,
+                )
+            except Exception:
+                logger.exception(
+                    "Auto-summary retry failed for thread %s; giving up",
+                    channel_id,
+                )
+                return None, entries
+
+            return summary_text, retry_entries
+
+        return summary_text, entries
+
+    async def _post_fallback_if_enabled(
+        self, target_channel, thread, closer, summary_text, entries
+    ):
+        """Post the summary on its own when the merge cannot happen."""
+        if not self.fallback_to_standalone:
+            return
+
+        await self._post_standalone_summary(
+            target_channel,
+            thread,
+            closer,
+            summary_text,
+            entries,
+        )
+
+    def _merged_embed(self, original_embed, recipient_label, summary_text):
+        """Clone the closure embed with the summary appended to it."""
+        embed = discord.Embed.from_dict(original_embed.to_dict())
+        original_description = original_embed.description or ""
+
+        # Strip a previous summary section so a retry never duplicates it.
+        if "**AI Ticket Summary" in original_description:
+            original_description = original_description.split(
+                "**AI Ticket Summary", 1
+            )[0].rstrip()
+
+        # Keep the closure header intact: trim the summary, not the
+        # whole description, when Discord's 4096 limit would bite.
+        budget = 4096 - len(original_description) - 6
+
+        if budget < 1:
+            budget = 0
+
+        trimmed_summary = summary_text[:budget]
+        embed.description = (
+            f"{original_description}\n\n"
+            f"**AI Ticket Summary • {recipient_label}**\n\n{trimmed_summary}"
+        )[:4096]
+        return embed
+
+    async def _merge_into_closure(
+        self, target_channel, thread, closer, summary_text, entries
+    ):
+        """Add the summary to Modmail's closure log, or fall back."""
+        # Find the closure log already sent by Modmail.
+        try:
+            log_message = await self._find_closure_log_message_with_retry(
+                target_channel,
+                thread,
+            )
+        except Exception:
+            logger.exception(
+                "Failed to search for closure log for thread %s",
+                thread.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+            return
+
+        if not log_message:
+            logger.warning(
+                "Could not find closure log message for thread %s",
+                thread.id,
+            )
+            logger.warning(
+                "Posting standalone AI summary for thread %s instead",
+                thread.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+            return
+
+        if not log_message.embeds:
+            logger.warning(
+                "Closure log message %s has no embeds",
+                log_message.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+            return
+
+        original_embed = log_message.embeds[0]
+
+        if thread.recipient:
+            recipient_label = str(thread.recipient)
+        else:
+            recipient_label = f"User {thread.id}"
+
+        embed = self._merged_embed(
+            original_embed, recipient_label, summary_text
+        )
+
+        try:
+            # Edit the original closure log. Do not send another message.
+            await log_message.edit(embed=embed)
+            logger.info(
+                "Successfully merged AI summary into closure log. "
+                "Thread=%s Message=%s",
+                thread.id,
+                log_message.id,
+            )
+        except discord.Forbidden:
+            logger.exception(
+                "Missing permission to edit closure log for thread %s",
+                thread.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+        except discord.NotFound:
+            logger.warning(
+                "Closure log message disappeared before it could be edited "
+                "for thread %s",
+                thread.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+        except Exception:
+            logger.exception(
+                "Failed to merge AI summary into closure log for thread %s",
+                thread.id,
+            )
+            await self._post_fallback_if_enabled(
+                target_channel, thread, closer, summary_text, entries
+            )
+
+    async def _on_thread_close_impl(
+        self,
+        thread,
+        closer,
+        silent,
+        delete_channel,
+        message,
+        scheduled=None,
+    ):
+        if not self.client:
+            logger.warning("AI summary skipped: API client is not configured.")
+            return
+
+        target_channel = await self._close_target_channel()
+
+        if not target_channel:
+            logger.warning(
+                "Cannot merge AI summary for thread %s: log channel not found.",
+                thread.id,
+            )
+            return
+
+        channel_id = thread.channel.id
+        entries = await self._collect_close_entries(thread, channel_id)
+
+        if entries is None:
+            return
 
         if not entries or len(entries) < self.min_messages:
             logger.info(
@@ -925,60 +1208,12 @@ class AISummary(commands.Cog):
             )
             return
 
-        try:
-            summary_text = await self._generate_summary(
-                entries,
-                thread=thread,
-            )
+        summary_text, entries = await self._summarise_on_close(
+            thread, channel_id, entries
+        )
 
-        except RateLimitError:
-            logger.exception(
-                "AI API rate limit reached for thread %s; "
-                "every configured provider is exhausted",
-                channel_id,
-            )
+        if summary_text is None:
             return
-
-        except APIStatusError as e:
-            logger.exception(
-                "AI API error for thread %s: status=%s message=%s",
-                channel_id,
-                e.status_code,
-                e.message,
-            )
-            return
-
-        except Exception:
-            if not self.db_retry:
-                logger.exception(
-                    "Auto-summary failed for thread %s",
-                    channel_id,
-                )
-                return
-
-            logger.exception(
-                "Auto-summary failed for thread %s; "
-                "retrying once from the saved log",
-                channel_id,
-            )
-            retry_entries = await self._collect_from_db(channel_id)
-
-            if not retry_entries or retry_entries == entries:
-                return
-
-            entries = retry_entries
-
-            try:
-                summary_text = await self._generate_summary(
-                    entries,
-                    thread=thread,
-                )
-            except Exception:
-                logger.exception(
-                    "Auto-summary retry failed for thread %s; giving up",
-                    channel_id,
-                )
-                return
 
         if not summary_text:
             logger.warning(
@@ -995,171 +1230,11 @@ class AISummary(commands.Cog):
                 summary_text,
                 entries,
             )
-
             return
 
-        # Find the closure log already sent by Modmail.
-        try:
-            log_message = await self._find_closure_log_message_with_retry(
-                target_channel,
-                thread,
-            )
-
-        except Exception:
-            logger.exception(
-                "Failed to search for closure log for thread %s",
-                thread.id,
-            )
-
-            if self.fallback_to_standalone:
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
-            return
-
-        if not log_message:
-            logger.warning(
-                "Could not find closure log message for thread %s",
-                thread.id,
-            )
-
-            if self.fallback_to_standalone:
-                logger.warning(
-                    "Posting standalone AI summary for thread %s instead",
-                    thread.id,
-                )
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
-            return
-
-        if not log_message.embeds:
-            logger.warning(
-                "Closure log message %s has no embeds",
-                log_message.id,
-            )
-
-            if self.fallback_to_standalone:
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
-            return
-
-        original_embed = log_message.embeds[0]
-
-        recipient_label = (
-            str(thread.recipient)
-            if thread.recipient
-            else f"User {thread.id}"
+        await self._merge_into_closure(
+            target_channel, thread, closer, summary_text, entries
         )
-
-        # Clone the original embed to preserve its existing information.
-        embed = discord.Embed.from_dict(original_embed.to_dict())
-
-        summary_section = (
-            f"**AI Ticket Summary • {recipient_label}**\n\n"
-            f"{summary_text}"
-        )
-
-        original_description = original_embed.description or ""
-
-        if "**AI Ticket Summary" not in original_description:
-            combined_description = (
-                f"{original_description}\n\n{summary_section}"
-                if original_description
-                else summary_section
-            )
-        else:
-            combined_description = (
-                original_description.split(
-                    "**AI Ticket Summary",
-                    1,
-                )[0].rstrip()
-                + "\n\n"
-                + summary_section
-            )
-
-        # Keep the closure header intact: trim the summary, not the
-        # whole description, when Discord's 4096 limit would bite.
-        budget = 4096 - len(original_description) - 6
-
-        if budget < 1:
-            budget = 0
-
-        trimmed_summary = summary_text[:budget]
-        embed.description = (
-            f"{original_description}\n\n"
-            f"**AI Ticket Summary • {recipient_label}**\n\n{trimmed_summary}"
-        )[:4096]
-
-        try:
-            # Edit the original closure log. Do not send another message.
-            await log_message.edit(embed=embed)
-
-            logger.info(
-                "Successfully merged AI summary into closure log. "
-                "Thread=%s Message=%s",
-                thread.id,
-                log_message.id,
-            )
-
-        except discord.Forbidden:
-            logger.exception(
-                "Missing permission to edit closure log for thread %s",
-                thread.id,
-            )
-
-            if self.fallback_to_standalone:
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
-
-        except discord.NotFound:
-            logger.warning(
-                "Closure log message disappeared before it could be edited "
-                "for thread %s",
-                thread.id,
-            )
-
-            if self.fallback_to_standalone:
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
-
-        except Exception:
-            logger.exception(
-                "Failed to merge AI summary into closure log for thread %s",
-                thread.id,
-            )
-
-            if self.fallback_to_standalone:
-                await self._post_standalone_summary(
-                    target_channel,
-                    thread,
-                    closer,
-                    summary_text,
-                    entries,
-                )
 
     @commands.command(aliases=["sum", "tldr"])
     @checks.has_permissions(PermissionLevel.SUPPORTER)
